@@ -1,0 +1,8 @@
+{
+  "rust-analyzer.check.overrideCommand": [
+    "cargo",
+    "check",
+    "--all-targets",
+    "--message-format=json"
+  ]
+}
