@@ -1,23 +1,30 @@
-[workspace]
-resolver = "3"
-members = ["arena"]
-
-[workspace.package]
+[package]
+name = "thunderdome"
+description = "Formally verified allocators for embedded systems"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["Fay Carsons <faycarsons23@gmail.com>"]
+publish = false
 
-[workspace.dependencies]
-proptest = "1.12.0"
+# A workspace of its own, so a workspace it's nested inside doesn't claim it.
+[workspace]
+
+[dependencies]
 # Pinned to the Verus release in flake.nix, whose vstd.vir it must match.
 vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
 
-[workspace.lints.rust]
+[dev-dependencies]
+proptest = "1.12.0"
+
+[lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
 unreachable_pub = "warn"
 
-[workspace.lints.clippy]
+[lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+[package.metadata.verus]
+verify = true

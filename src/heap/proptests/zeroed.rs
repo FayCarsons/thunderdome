@@ -1,6 +1,4 @@
-use super::{CAPACITY, align, layout};
-use crate::arena::{Arena, Buffer};
-use crate::direction::{Direction, Down, Up};
+use super::layout;
 use core::alloc::Allocator;
 use proptest::prelude::*;
 
@@ -12,13 +10,15 @@ fn all(block: &[u8], value: u8) -> bool {
 
 /// Zeroing happens outside the verified core, over bytes earlier blocks left
 /// behind.
-fn zeroed_blocks_are_zero<Dir>(size: usize, extra: usize, align: usize) -> Result<(), TestCaseError>
+pub(crate) fn zeroed_blocks_are_zero<A>(
+    allocator: &A,
+    size: usize,
+    extra: usize,
+    align: usize,
+) -> Result<(), TestCaseError>
 where
-    Dir: Direction,
+    A: Allocator,
 {
-    let mut buffer = Buffer::<CAPACITY>::new();
-    let arena = Arena::<CAPACITY, Dir>::new(&mut buffer);
-    let allocator = &arena;
     let old = layout(size, align)?;
     let new = layout(size + extra, align)?;
 
@@ -49,16 +49,4 @@ where
     prop_assert!(all(&grown[old.size()..], 0), "grow_zeroed left dirt");
 
     Ok(())
-}
-
-proptest! {
-    #[test]
-    fn zeroed_blocks_are_zero_bumping_down(size in 0..=64usize, extra in 0..=64usize, align in align()) {
-        zeroed_blocks_are_zero::<Down>(size, extra, align)?;
-    }
-
-    #[test]
-    fn zeroed_blocks_are_zero_bumping_up(size in 0..=64usize, extra in 0..=64usize, align in align()) {
-        zeroed_blocks_are_zero::<Up>(size, extra, align)?;
-    }
 }

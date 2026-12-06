@@ -1,6 +1,4 @@
-use super::CAPACITY;
-use crate::arena::{Arena, Buffer};
-use crate::direction::{Direction, Down, Up};
+use core::alloc::Allocator;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use std::vec::Vec;
@@ -8,12 +6,16 @@ use std::vec::Vec;
 const VECS: usize = 3;
 
 #[derive(Debug, Clone)]
-enum VecOp {
+pub(crate) enum VecOp {
     Push(usize, u32),
     Pop(usize),
     Truncate(usize, Index),
     ShrinkToFit(usize),
     Reserve(usize, usize),
+}
+
+pub(crate) fn vec_ops() -> impl Strategy<Value = Vec<VecOp>> {
+    prop::collection::vec(vec_op(), 1..200)
 }
 
 fn vec_op() -> impl Strategy<Value = VecOp> {
@@ -28,14 +30,11 @@ fn vec_op() -> impl Strategy<Value = VecOp> {
 }
 
 /// Reserving may fail when full: that's the only allowed difference.
-fn vecs_match_std<Dir>(ops: Vec<VecOp>) -> Result<(), TestCaseError>
+pub(crate) fn vecs_match_std<A>(allocator: &A, ops: Vec<VecOp>) -> Result<(), TestCaseError>
 where
-    Dir: Direction,
+    A: Allocator,
 {
-    let mut buffer = Buffer::<CAPACITY>::new();
-    let arena = Arena::<CAPACITY, Dir>::new(&mut buffer);
-    let mut ours: [Vec<u32, &Arena<CAPACITY, Dir>>; VECS] =
-        core::array::from_fn(|_| Vec::new_in(&arena));
+    let mut ours: [Vec<u32, &A>; VECS] = core::array::from_fn(|_| Vec::new_in(allocator));
     let mut theirs: [Vec<u32>; VECS] = Default::default();
 
     for op in ops {
@@ -64,16 +63,4 @@ where
     }
 
     Ok(())
-}
-
-proptest! {
-    #[test]
-    fn vecs_match_std_bumping_down(ops in prop::collection::vec(vec_op(), 1..200)) {
-        vecs_match_std::<Down>(ops)?;
-    }
-
-    #[test]
-    fn vecs_match_std_bumping_up(ops in prop::collection::vec(vec_op(), 1..200)) {
-        vecs_match_std::<Up>(ops)?;
-    }
 }

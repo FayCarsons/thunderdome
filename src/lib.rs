@@ -6,10 +6,10 @@
 #[cfg(test)]
 extern crate std;
 
-mod allocator;
-mod arena;
-mod direction;
+pub mod arena;
+mod buffer;
+mod heap;
 mod layout;
+mod span;
 
-pub use arena::{Arena, Buffer};
-pub use direction::{Down, Up};
+pub use buffer::Buffer;

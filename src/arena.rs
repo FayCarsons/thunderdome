@@ -1,5 +1,4 @@
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
 use vstd::cell::CellId;
 use vstd::cell::pcell::{PCell, PointsTo};
 use vstd::invariant::{InvariantPredicate, LocalInvariant};
@@ -7,34 +6,24 @@ use vstd::open_local_invariant;
 use vstd::prelude::*;
 use vstd::raw_ptr::{PointsToRaw, Provenance};
 
-use crate::direction::{Direction, Down};
+use crate::buffer::Buffer;
+use crate::heap::{Heap, allocator};
 #[cfg(verus_keep_ghost)]
-use crate::direction::{Span, block_span, carves, releases};
+use crate::heap::is_aligned_nonnull;
 use crate::layout::Layout;
+#[cfg(verus_keep_ghost)]
+use crate::span::{Span, block_span};
+use direction::Direction;
+#[cfg(verus_keep_ghost)]
+use direction::{carves, releases};
+
+pub use direction::{Down, Up};
+
+mod direction;
+#[cfg(test)]
+mod proptests;
 
 verus! {
-    #[repr(align(16))]
-    pub struct Buffer<const N: usize>([MaybeUninit<u8>; N]);
-
-    impl<const N: usize> Buffer<N> {
-        pub const fn new() -> Self {
-            Self([MaybeUninit::uninit(); N])
-        }
-
-        // Trusted: `&mut self` grants these `N` bytes alone, and no Rust object
-        // wraps the address space.
-        #[verifier::external_body]
-        fn claim(&mut self) -> ((base, memory): (*mut u8, Tracked<PointsToRaw>))
-            ensures
-                memory@.is_range(base@.addr as int, N as int),
-                memory@.provenance() == base@.provenance,
-                base@.addr != 0,
-                base@.addr + N <= usize::MAX,
-        {
-            (self.0.as_mut_ptr().cast(), Tracked::assume_new())
-        }
-    }
-
     tracked struct State {
         tracked position: PointsTo<usize>,
         tracked free: PointsToRaw,
@@ -112,20 +101,6 @@ verus! {
             Key { cell: self.position.id(), base: self.base@.addr, provenance: self.base@.provenance }
         }
 
-        pub(crate) closed spec fn is_block(self, pointer: *mut u8, size: usize, block: PointsToRaw) -> bool {
-            &&& block.is_range(pointer@.addr as int, size as int)
-            &&& block.provenance() == pointer@.provenance
-            &&& pointer@.provenance == self.base@.provenance
-            &&& self.base@.addr <= pointer@.addr
-            &&& pointer@.addr + size <= self.base@.addr + N
-        }
-
-        pub(crate) closed spec fn is_aligned_block(self, pointer: *mut u8, layout: &Layout, block: PointsToRaw) -> bool {
-            &&& self.is_block(pointer, layout.size(), block)
-            &&& pointer@.addr != 0
-            &&& layout.aligns(pointer@.addr as int)
-        }
-
         pub fn new(buffer: &'buffer mut Buffer<N>) -> Self {
             let (base, free) = buffer.claim();
             Self::fresh(base, free)
@@ -147,7 +122,7 @@ verus! {
             Self { base, position, state: Tracked(invariant), buffer: PhantomData }
         }
 
-        pub(crate) fn base(&self) -> *mut u8 {
+        fn base(&self) -> *mut u8 {
             self.base
         }
 
@@ -187,9 +162,49 @@ verus! {
             *self = Self::fresh(self.base, memory);
         }
 
-        pub(crate) fn allocate_block(&self, layout: &Layout) -> (allocated: Option<(*mut u8, Tracked<PointsToRaw>)>)
-            ensures allocated matches Some((pointer, block)) ==> self.is_aligned_block(pointer, layout, block@),
+        fn commit(&self, Tracked(state): Tracked<&mut State>, Ghost(from): Ghost<usize>, next: usize, start: usize, layout: &Layout)
+            -> (block: (*mut u8, Tracked<PointsToRaw>))
+            requires
+                old(state).position.id() == self.position.id(),
+                covers_free::<N, Dir>(old(state).free, self.key(), from),
+                next <= N,
+                start + layout.size() <= N,
+                carves(Dir::free(from, N), Dir::free(next, N), self.base@.addr, layout, start as int),
+            ensures
+                Coupling::<N, Dir>::inv(self.key(), *final(state)),
+                self.is_block(block.0, layout.size(), block.1@),
+                is_aligned_nonnull(block.0, layout),
+            opens_invariants none
+            no_unwind
         {
+            proof { use_type_invariant(self); }
+
+            let base = self.base.addr();
+            let ghost new = Dir::free(next, N);
+            let tracked mut free = PointsToRaw::empty(self.base@.provenance);
+            proof { vstd::modes::tracked_swap(&mut state.free, &mut free); }
+            let tracked (kept, rest) = free.split(Set::range(base + new.start, base + new.end));
+            let tracked (block, _) = rest.split(Set::range(base + start, base + start + layout.size()));
+            proof { state.free = kept; }
+            self.position.write(Tracked(&mut state.position), next);
+
+            (self.base.with_addr(base + start), Tracked(block))
+        }
+    }
+
+    impl<'buffer, const N: usize, Dir> Heap for Arena<'buffer, N, Dir>
+    where
+        Dir: Direction,
+    {
+        closed spec fn is_block(&self, pointer: *mut u8, size: usize, block: PointsToRaw) -> bool {
+            &&& block.is_range(pointer@.addr as int, size as int)
+            &&& block.provenance() == pointer@.provenance
+            &&& pointer@.provenance == self.base@.provenance
+            &&& self.base@.addr <= pointer@.addr
+            &&& pointer@.addr + size <= self.base@.addr + N
+        }
+
+        fn allocate_block(&self, layout: &Layout) -> (allocated: Option<(*mut u8, Tracked<PointsToRaw>)>) {
             proof { use_type_invariant(self); }
 
             let base = self.base.addr();
@@ -204,9 +219,7 @@ verus! {
             allocated
         }
 
-        pub(crate) fn release_block(&self, pointer: *mut u8, size: usize, Tracked(block): Tracked<PointsToRaw>)
-            requires self.is_block(pointer, size, block),
-        {
+        fn release_block(&self, pointer: *mut u8, size: usize, Tracked(block): Tracked<PointsToRaw>) {
             proof { use_type_invariant(self); }
 
             let start = pointer.addr() - self.base.addr();
@@ -221,10 +234,8 @@ verus! {
             });
         }
 
-        pub(crate) fn resize_block(&self, pointer: *mut u8, old_size: usize, Tracked(block): Tracked<PointsToRaw>, layout: &Layout)
+        fn resize_block(&self, pointer: *mut u8, old_size: usize, Tracked(block): Tracked<PointsToRaw>, layout: &Layout)
             -> (resized: Result<(*mut u8, Tracked<PointsToRaw>), Tracked<PointsToRaw>>)
-            requires self.is_block(pointer, old_size, block),
-            ensures resized matches Ok((pointer, block)) ==> self.is_aligned_block(pointer, layout, block@),
         {
             proof { use_type_invariant(self); }
 
@@ -258,33 +269,28 @@ verus! {
 
             resized
         }
-
-        fn commit(&self, Tracked(state): Tracked<&mut State>, Ghost(from): Ghost<usize>, next: usize, start: usize, layout: &Layout)
-            -> (block: (*mut u8, Tracked<PointsToRaw>))
-            requires
-                old(state).position.id() == self.position.id(),
-                covers_free::<N, Dir>(old(state).free, self.key(), from),
-                next <= N,
-                start + layout.size() <= N,
-                carves(Dir::free(from, N), Dir::free(next, N), self.base@.addr, layout, start as int),
-            ensures
-                Coupling::<N, Dir>::inv(self.key(), *final(state)),
-                self.is_aligned_block(block.0, layout, block.1@),
-            opens_invariants none
-            no_unwind
-        {
-            proof { use_type_invariant(self); }
-
-            let base = self.base.addr();
-            let ghost new = Dir::free(next, N);
-            let tracked mut free = PointsToRaw::empty(self.base@.provenance);
-            proof { vstd::modes::tracked_swap(&mut state.free, &mut free); }
-            let tracked (kept, rest) = free.split(Set::range(base + new.start, base + new.end));
-            let tracked (block, _) = rest.split(Set::range(base + start, base + start + layout.size()));
-            proof { state.free = kept; }
-            self.position.write(Tracked(&mut state.position), next);
-
-            (self.base.with_addr(base + start), Tracked(block))
-        }
     }
 } // verus!
+
+allocator!(['buffer, const N: usize, Dir: Direction] Arena<'buffer, N, Dir>);
+
+impl<'buffer, const N: usize, Dir> Arena<'buffer, N, Dir>
+where
+    Dir: Direction,
+{
+    pub fn clear_zeroed(&mut self) {
+        self.clear();
+
+        // SAFETY: `&mut self` means no block is in use, and the arena owns `N`
+        // bytes from its base.
+        unsafe { self.base().write_bytes(0, N) };
+    }
+
+    pub fn scope<R>(&mut self, f: impl FnOnce(&Self) -> R) -> R {
+        let result = f(self);
+
+        self.clear();
+
+        result
+    }
+}

@@ -30,6 +30,13 @@
           miri = callPackage ./nix/miri.nix { };
           verus = callPackage ./nix/verus.nix { };
         };
+
+        rust-toolchain = pkgs.rust-bin.stable.latest.default.override {
+          extensions = [
+            "rust-src"
+            "rust-analyzer"
+          ];
+        };
       in
       {
         packages = verifiers;
@@ -42,7 +49,7 @@
           packages =
             with pkgs;
             [
-              (callPackage ./nix/rust-toolchain.nix { })
+              rust-toolchain
 
               cargo-expand
               cargo-nextest
